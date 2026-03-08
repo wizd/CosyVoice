@@ -96,19 +96,20 @@ def _pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int) -> bytes:
 
 async def _stream_pcm_chunks(
     text: str,
-    prompt_text: str,
-    prompt_wav: str,
+    voice_name: str,
     speed: float,
 ) -> AsyncGenerator[bytes, None]:
     loop = asyncio.get_running_loop()
     q: asyncio.Queue = asyncio.Queue(maxsize=32)
+    preset = VOICE_PRESETS[voice_name]
 
     def _producer():
         try:
             for out in cosyvoice.inference_zero_shot(
                 text,
-                prompt_text,
-                prompt_wav,
+                preset["prompt_text"],
+                preset["prompt_wav"],
+                zero_shot_spk_id=voice_name,
                 stream=True,
                 speed=speed,
             ):
@@ -131,16 +132,18 @@ async def _stream_pcm_chunks(
 
 async def _synthesize_full_pcm(
     text: str,
-    prompt_text: str,
-    prompt_wav: str,
+    voice_name: str,
     speed: float,
 ) -> bytes:
+    preset = VOICE_PRESETS[voice_name]
+
     def _run():
         full = bytearray()
         for out in cosyvoice.inference_zero_shot(
             text,
-            prompt_text,
-            prompt_wav,
+            preset["prompt_text"],
+            preset["prompt_wav"],
+            zero_shot_spk_id=voice_name,
             stream=False,
             speed=speed,
         ):
@@ -196,19 +199,11 @@ async def create_speech(req: TTSRequest):
             detail=f"Unsupported response_format: {fmt}",
         )
 
-    voice = VOICE_PRESETS[req.voice]
-    prompt_text = voice["prompt_text"]
-    prompt_wav = voice["prompt_wav"]
-    if not os.path.exists(prompt_wav):
-        raise HTTPException(status_code=500, detail=f"Prompt wav not found: {prompt_wav}")
-
     if req.stream:
         media_type = "application/octet-stream" if fmt == "pcm" else "audio/wav"
 
         async def _gen():
             if fmt == "wav":
-                # Streamed WAV with unknown length header (0xFFFFFFFF).
-                # Most realtime clients can consume it as a live WAV stream.
                 with io.BytesIO() as hdr:
                     with wave.open(hdr, "wb") as wf:
                         wf.setnchannels(1)
@@ -221,8 +216,7 @@ async def create_speech(req: TTSRequest):
                 yield bytes(raw)
             async for chunk in _stream_pcm_chunks(
                 req.input,
-                prompt_text,
-                prompt_wav,
+                req.voice,
                 req.speed,
             ):
                 yield chunk
@@ -237,7 +231,7 @@ async def create_speech(req: TTSRequest):
             },
         )
 
-    pcm = await _synthesize_full_pcm(req.input, prompt_text, prompt_wav, req.speed)
+    pcm = await _synthesize_full_pcm(req.input, req.voice, req.speed)
     if fmt == "pcm":
         return Response(content=pcm, media_type="application/octet-stream")
     if fmt == "wav":
@@ -250,15 +244,47 @@ async def create_speech(req: TTSRequest):
     return Response(content=wav_bytes, media_type="audio/mpeg")
 
 
+def _cache_voice_presets():
+    """Pre-compute prompt features for all voice presets via add_zero_shot_spk."""
+    import logging as _log
+
+    for name, preset in VOICE_PRESETS.items():
+        wav_path = preset["prompt_wav"]
+        if not os.path.exists(wav_path):
+            _log.warning("skip caching voice %s: wav not found %s", name, wav_path)
+            continue
+        cosyvoice.add_zero_shot_spk(preset["prompt_text"], wav_path, name)
+        _log.info("cached voice preset: %s", name)
+
+
 def _warmup():
     for _ in cosyvoice.inference_zero_shot(
         "你好",
         DEFAULT_PROMPT_TEXT,
         DEFAULT_PROMPT_WAV,
-        stream=False,
+        zero_shot_spk_id="default",
+        stream=True,
         speed=1.0,
     ):
         break
+
+
+_do_warmup = False
+
+
+@app.on_event("startup")
+async def _async_warmup():
+    if not _do_warmup:
+        return
+
+    def _run():
+        import logging as _log
+
+        _log.info("async warmup started")
+        _warmup()
+        _log.info("async warmup done")
+
+    asyncio.get_running_loop().run_in_executor(None, _run)
 
 
 def main():
@@ -279,7 +305,7 @@ def main():
     parser.add_argument("--no-warmup", dest="warmup", action="store_false")
     args = parser.parse_args()
 
-    global cosyvoice, gpu_semaphore
+    global cosyvoice, gpu_semaphore, _do_warmup
     if args.load_vllm:
         _register_vllm_model_if_needed()
     gpu_semaphore = asyncio.Semaphore(max(1, args.gpu_concurrency))
@@ -290,8 +316,8 @@ def main():
         load_trt=args.load_trt,
         trt_concurrent=max(1, args.trt_concurrent),
     )
-    if args.warmup:
-        _warmup()
+    _cache_voice_presets()
+    _do_warmup = args.warmup
 
     import uvicorn
 
